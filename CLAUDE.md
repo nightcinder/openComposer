@@ -38,7 +38,10 @@ Live, read-only smoke test (needs a client cert the controller trusts):
 ```bash
 C4_CERT=client.pem C4_KEY=client.key cargo run -p c4 --example live -- vd.local 192.168.1.50
 ```
-Headless MCP server for end-to-end tests (auto-approves writes on the first host only —
+`openComposer --headless` is the always-on mode. It serves MCP using the desktop app's saved
+settings and identity.
+
+`examples/headless` stays the end-to-end test harness (auto-approves writes on the first host only —
 point it at the Virtual Director). It listens on loopback only and writes its token and web UI
 key to `mcp-token` and `webui-key` (mode 0600) in `OPENCOMPOSER_DATA`. `C4_P12`/`C4_P12_PASSWORD`
 replace the PEM pair, `OC_WRITES=read-only` makes every host read-only, and pinned fingerprints

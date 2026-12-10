@@ -3599,6 +3599,7 @@ dependencies = [
  "rmcp",
  "rustls",
  "schemars 1.2.3",
+ "secret-service",
  "semver",
  "serde",
  "serde_json",

@@ -39,6 +39,25 @@ when you choose to restart.
 On Linux the certificate's key is kept in the desktop's Secret Service keyring (GNOME Keyring
 or KWallet), so one has to be running and unlocked.
 
+## Headless mode
+
+Set up the client identity, Directors and MCP settings in openComposer, then quit the app
+and run `openComposer.exe --headless`. It serves MCP without opening a window or WebView2.
+It uses the saved Director access modes, MCP port, token, LAN setting and OS keyring.
+The saved port must be free, and the keyring must allow access without a prompt.
+Stop the headless instance before reopening the desktop app.
+
+Use the saved bearer token to connect. Writes that need approval and new OAuth sign-ins
+stay pending in the headless process and produce warnings. Read-only and automatic access use
+their saved settings.
+Logs go to `logs/headless.log` in the app data directory and to stderr when available.
+
+To start at Windows logon, create a task in Task Scheduler under the same Windows account
+you used to set up openComposer. Set the trigger to **At log on** and select **Run only when
+user is logged on**. Set the action to **Start a program**, choose the installed
+`openComposer.exe` and put `--headless` in **Add arguments**. In **Settings**, clear
+**Stop the task if it runs longer than**.
+
 ## Building
 
 Needs Rust (stable) and Node 22. On Linux, also the WebKitGTK development packages; on

@@ -7,5 +7,8 @@ fn main() {
         opencomposer::bridge::main(args.iter().any(|a| a == "--agent"));
         return;
     }
+    if args.iter().any(|a| a == "--headless") {
+        std::process::exit(opencomposer::run_headless());
+    }
     opencomposer::run();
 }

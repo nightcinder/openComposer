@@ -30,10 +30,7 @@ impl StoredIdentity {
 fn keychain_key(create: bool) -> anyhow::Result<[u8; 32]> {
     let entry = keyring::Entry::new(SERVICE, ACCOUNT).map_err(no_store)?;
     match entry.get_password().map_err(no_store) {
-        Ok(hexkey) => {
-            let v = hex::decode(hexkey)?;
-            v.try_into().map_err(|_| anyhow::anyhow!("keychain entry is not a 32-byte key"))
-        }
+        Ok(hexkey) => decode_key(hexkey),
         Err(keyring::Error::NoEntry) if create => {
             let mut k = [0u8; 32];
             rand::fill(&mut k);
@@ -42,6 +39,10 @@ fn keychain_key(create: bool) -> anyhow::Result<[u8; 32]> {
         }
         Err(e) => Err(e.into()),
     }
+}
+
+fn decode_key(hexkey: impl AsRef<[u8]>) -> anyhow::Result<[u8; 32]> {
+    hex::decode(hexkey)?.try_into().map_err(|_| anyhow::anyhow!("keychain entry is not a 32-byte key"))
 }
 
 /// Linux has no built-in keychain: the key lives in the desktop's Secret Service, which a
@@ -70,9 +71,51 @@ pub fn save(path: &Path, id: &StoredIdentity) -> anyhow::Result<()> {
 }
 
 pub fn load(path: &Path) -> anyhow::Result<Option<StoredIdentity>> {
-    match unseal(path)? {
+    load_with_key(path, || keychain_key(false))
+}
+
+fn load_with_key(path: &Path, key: impl FnOnce() -> anyhow::Result<[u8; 32]>) -> anyhow::Result<Option<StoredIdentity>> {
+    match unseal_with_key(path, key)? {
         Some(plain) => Ok(Some(serde_json::from_slice(&plain)?)),
         None => Ok(None),
+    }
+}
+
+pub(crate) fn load_unattended(path: &Path) -> anyhow::Result<Option<StoredIdentity>> {
+    // Credential Manager's read API does not prompt. Keychain Services can suppress
+    // interaction for the whole process, including subsequent keychain reads.
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "Security", kind = "framework")]
+        unsafe extern "C" {
+            fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
+        }
+        let status = unsafe { SecKeychainSetUserInteractionAllowed(0) };
+        anyhow::ensure!(status == 0, "could not disable macOS keychain prompts (OSStatus {status})");
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    return load(path);
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    return load_with_key(path, secret_service_key);
+
+    #[cfg(not(any(windows, all(unix, not(any(target_os = "ios", target_os = "android"))))))]
+    anyhow::bail!("unattended keyring access is unavailable on this platform");
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+fn secret_service_key() -> anyhow::Result<[u8; 32]> {
+    use secret_service::{EncryptionType, blocking::SecretService};
+
+    // Match the keyring backend's service and username attributes. Read only
+    // unlocked items, since the backend's lookup would try to unlock locked ones.
+    let service = SecretService::connect(EncryptionType::Dh)?;
+    let found = service.search_items([("service", SERVICE), ("username", ACCOUNT)].into())?;
+    anyhow::ensure!(found.locked.is_empty(), "the Secret Service identity key is locked");
+    match found.unlocked.as_slice() {
+        [item] => decode_key(item.get_secret()?),
+        [] => anyhow::bail!("the Secret Service identity key is missing"),
+        _ => anyhow::bail!("multiple Secret Service entries match the identity key"),
     }
 }
 
@@ -97,11 +140,15 @@ pub fn seal(path: &Path, plain: &[u8]) -> anyhow::Result<()> {
 
 /// Unseal bytes written by [`seal`]; `Ok(None)` when the file is absent.
 pub fn unseal(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    unseal_with_key(path, || keychain_key(false))
+}
+
+fn unseal_with_key(path: &Path, key: impl FnOnce() -> anyhow::Result<[u8; 32]>) -> anyhow::Result<Option<Vec<u8>>> {
     let Ok(bytes) = std::fs::read(path) else { return Ok(None) };
     if bytes.len() < 13 {
         anyhow::bail!("sealed file is damaged");
     }
-    let key = keychain_key(false)?;
+    let key = key()?;
     let cipher = ChaCha20Poly1305::new(&Key::from(key));
     let plain = cipher
         .decrypt(&Nonce::from(<[u8; 12]>::try_from(&bytes[..12])?), &bytes[12..])

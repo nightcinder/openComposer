@@ -579,6 +579,20 @@ fn set_status(app: &App, s: McpStatus) {
 
 /// (Re)start the server with the current settings.
 pub async fn restart(app: Arc<App>) {
+    let _ = restart_with(app, None).await;
+}
+
+pub(crate) async fn restart_fixed(
+    app: Arc<App>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    restart_with(app, Some(shutdown)).await
+}
+
+async fn restart_with(
+    app: Arc<App>,
+    headless_shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     if let Some(h) = RUNNING.get_or_init(Default::default).lock().unwrap().take() {
         h.abort();
     }
@@ -590,11 +604,17 @@ pub async fn restart(app: Arc<App>) {
     // agent on a free loopback port, and say so: external clients need the configured one.
     let (listener, fallback) = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => (l, None),
+        Err(e) if headless_shutdown.is_some() => {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                anyhow::bail!("port {} in use, is the GUI running?", cfg.port);
+            }
+            anyhow::bail!("can't listen on {addr}: {e}");
+        }
         Err(e) => match tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await {
             Ok(l) => (l, Some(format!("port {} is in use ({e}); external MCP clients can't connect until it's free", cfg.port))),
             Err(e2) => {
                 set_status(&app, McpStatus { listening: false, url, lan: cfg.lan, error: Some(format!("can't listen on {addr}: {e}; no fallback either: {e2}")), port: 0 });
-                return;
+                return Err(e2.into());
             }
         },
     };
@@ -624,11 +644,17 @@ pub async fn restart(app: Arc<App>) {
         .merge(crate::oauth::router(app.clone()));
     set_status(&app, McpStatus { listening: true, url, lan: cfg.lan, error: fallback, port });
     let task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router).await {
+        let server = axum::serve(listener, router);
+        let result = match headless_shutdown {
+            Some(signal) => server.with_graceful_shutdown(async move { let _ = signal.await; }).await,
+            None => server.await,
+        };
+        if let Err(e) = result {
             tracing::error!("MCP server stopped: {e}");
         }
     });
     *RUNNING.get_or_init(Default::default).lock().unwrap() = Some(task.abort_handle());
+    Ok(task)
 }
 
 /// This machine's LAN address, for the URL shown to other machines.
@@ -636,4 +662,30 @@ pub fn lan_ip() -> Option<String> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("192.0.2.1:9").ok()?;
     Some(s.local_addr().ok()?.ip().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Paths};
+
+    #[tokio::test]
+    async fn headless_rejects_an_occupied_configured_port() -> anyhow::Result<()> {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = occupied.local_addr()?.port();
+        let paths = Paths { data: std::env::temp_dir().join(format!("oc-mcp-{}", uuid::Uuid::new_v4())) };
+        std::fs::create_dir(&paths.data)?;
+        let mut cfg = Config::default();
+        cfg.mcp.port = port;
+        cfg.mcp.lan = false;
+        cfg.save(&paths.config())?;
+        let app = App::new_headless(paths.clone());
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+
+        let result = restart_fixed(app, stopped).await;
+        std::fs::remove_file(paths.config())?;
+        std::fs::remove_dir(paths.data)?;
+        assert_eq!(result.unwrap_err().to_string(), format!("port {port} in use, is the GUI running?"));
+        Ok(())
+    }
 }

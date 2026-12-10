@@ -42,6 +42,7 @@ pub struct App {
     activity_seq: AtomicU64,
     pub http: reqwest::Client,
     emitter: OnceLock<SharedEmitter>,
+    pub(crate) headless: bool,
 }
 
 /// One connected Director plus the cached views of its project.
@@ -100,6 +101,14 @@ pub type AppResult<T> = Result<T, AppError>;
 
 impl App {
     pub fn new(paths: Paths) -> Arc<Self> {
+        Self::with_mode(paths, false)
+    }
+
+    pub(crate) fn new_headless(paths: Paths) -> Arc<Self> {
+        Self::with_mode(paths, true)
+    }
+
+    fn with_mode(paths: Paths, headless: bool) -> Arc<Self> {
         let config = Config::load(&paths.config());
         // Persist a generated MCP token on first run.
         let _ = config.save(&paths.config());
@@ -125,6 +134,7 @@ impl App {
                 .build()
                 .expect("http client"),
             emitter: OnceLock::new(),
+            headless,
         })
     }
 
