@@ -21,6 +21,9 @@ pub mod updates;
 pub mod views;
 pub mod webui;
 
+mod headless;
+pub use headless::run_headless;
+
 use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tracing_subscriber::prelude::*;

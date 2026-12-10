@@ -348,10 +348,15 @@ async fn propose_with(
     let (approved, note) = if (saved.mode == AccessMode::Auto || from_ui) && !always_ask {
         (true, None)
     } else {
-        let (tx, rx) = oneshot::channel();
-        app.approvals.waiters.lock().unwrap().insert(id.clone(), tx);
+        let decision = (!app.headless).then(|| {
+            let (tx, rx) = oneshot::channel();
+            app.approvals.waiters.lock().unwrap().insert(id.clone(), tx);
+            rx
+        });
         app.emit("approval", &approval);
         app.emit("attention", serde_json::json!({ "kind": "approval", "id": id, "title": approval.descriptions.first() }));
+        // Return the pending card and release the write lock. Only the GUI can decide it.
+        let Some(rx) = decision else { return Ok(approval) };
         match tokio::time::timeout(DECISION_TIMEOUT, rx).await {
             Ok(Ok(d)) => d,
             _ => {
@@ -378,6 +383,26 @@ async fn propose_with(
         a.note = note.clone();
     });
 
+    if app.headless && ops.iter().any(Op::changes_project) {
+        let (app2, saved2, before2) = (app.clone(), saved.clone(), before.clone());
+        let version = session.director.info.version.clone();
+        let label = format!("before change {id}");
+        let backup = tokio::task::spawn_blocking(move || backups::save_snapshot(&app2, &saved2, &version, &before2, &label)).await;
+        match backup.map_err(anyhow::Error::from).and_then(|result| result) {
+            Ok(path) => {
+                app.approvals.update(app, &id, |a| a.restore_point = Some(path.display().to_string()));
+            }
+            Err(e) => {
+                let error = format!("could not save the restore point: {e}");
+                app.approvals.update(app, &id, |a| {
+                    a.status = Status::Failed;
+                    a.error = Some(error.clone());
+                });
+                return Err(AppError::Other(error));
+            }
+        }
+    }
+
     let (applied, error, ops) = apply_all(app, &session, ops, &new_scenes).await;
     let ok = error.is_none();
     if !applied.is_empty() || ok {
@@ -389,7 +414,7 @@ async fn propose_with(
     // Save the restore point off the critical path. It captures the pre-change snapshot we still
     // hold, so writing it after applying is fine — only a command or Action leaves nothing to put
     // back. The card's restore-point link fills in once the write lands.
-    if ok && ops.iter().any(Op::changes_project) {
+    if !app.headless && ok && ops.iter().any(Op::changes_project) {
         let (app2, saved2, before2, id2) = (app.clone(), saved.clone(), before.clone(), id.clone());
         let version = session.director.info.version.clone();
         tokio::task::spawn_blocking(move || match backups::save_snapshot(&app2, &saved2, &version, &before2, "before change") {

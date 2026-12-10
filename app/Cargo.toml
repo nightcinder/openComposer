@@ -49,7 +49,11 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 tauri-build = { version = "2", features = [] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+# Already used by keyring. Headless reads must never request an unlock prompt.
+secret-service = "5.2.0"
