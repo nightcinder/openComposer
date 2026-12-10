@@ -45,6 +45,9 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.28.0", features = ["v4", "serde"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
+[dev-dependencies]
+tokio = { version = "1.54.0", features = ["test-util"] }
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

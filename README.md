@@ -48,9 +48,12 @@ The saved port must be free, and the keyring must allow access without a prompt.
 Stop the headless instance before reopening the desktop app.
 
 Use the saved bearer token to connect. Writes that need approval and new OAuth sign-ins
-stay pending in the headless process and produce warnings. Read-only and automatic access use
+stay pending in the headless process and produce warnings; a write that needs approval
+expires after 15 minutes and changes nothing. Read-only and automatic access use
 their saved settings.
 Logs go to `logs/headless.log` in the app data directory and to stderr when available.
+At 1 MiB the log rotates: the full file becomes `headless.log.1` (replacing the old one)
+and a new `headless.log` starts.
 
 To start at Windows logon, create a task in Task Scheduler under the same Windows account
 you used to set up openComposer. Set the trigger to **At log on** and select **Run only when
