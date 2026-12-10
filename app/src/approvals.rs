@@ -154,6 +154,18 @@ impl Approvals {
         UndoInfo { changes: plan.ops.len(), not_undone: plan.not_undone, undone_by: None }
     }
 
+    /// Give up on a card nobody decided. Nothing runs afterwards: the waiter is gone, and a card
+    /// that was already decided stays as it is.
+    fn expire(&self, app: &App, id: &str) -> Option<Approval> {
+        self.waiters.lock().unwrap().remove(id);
+        self.update(app, id, |a| {
+            if a.status == Status::Pending {
+                a.status = Status::Expired;
+                a.decided = Some(Utc::now());
+            }
+        })
+    }
+
     fn update(&self, app: &App, id: &str, f: impl FnOnce(&mut Approval)) -> Option<Approval> {
         let mut all = self.all.lock().unwrap();
         let a = all.iter_mut().find(|a| a.id == id)?;
@@ -355,18 +367,19 @@ async fn propose_with(
         });
         app.emit("approval", &approval);
         app.emit("attention", serde_json::json!({ "kind": "approval", "id": id, "title": approval.descriptions.first() }));
-        // Return the pending card and release the write lock. Only the GUI can decide it.
-        let Some(rx) = decision else { return Ok(approval) };
+        // Headless has no window to decide the card: return it pending (releasing the write
+        // lock) and let it expire in the background, as it would have while waiting here.
+        let Some(rx) = decision else {
+            let (app, id) = (app.clone(), id.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(DECISION_TIMEOUT).await;
+                app.approvals.expire(&app, &id);
+            });
+            return Ok(approval);
+        };
         match tokio::time::timeout(DECISION_TIMEOUT, rx).await {
             Ok(Ok(d)) => d,
-            _ => {
-                app.approvals.waiters.lock().unwrap().remove(&id);
-                let a = app.approvals.update(app, &id, |a| {
-                    a.status = Status::Expired;
-                    a.decided = Some(Utc::now());
-                });
-                return Ok(a.unwrap_or(approval));
-            }
+            _ => return Ok(app.approvals.expire(app, &id).unwrap_or(approval)),
         }
     };
     if !approved {
@@ -1010,6 +1023,48 @@ mod tests {
     use c4::director::{Catalog, ConnectionDef, DeviceInfo};
     use c4::model::{Item, ItemKind, Project};
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn headless_pending_approval_expires() {
+        let paths = crate::config::Paths { data: std::env::temp_dir().join(format!("oc-appr-{}", uuid::Uuid::new_v4())) };
+        std::fs::create_dir(&paths.data).unwrap();
+        let app = App::new_headless(paths.clone());
+        let approval = Approval {
+            id: "a".into(),
+            created: Utc::now(),
+            decided: None,
+            director_id: String::new(),
+            director_name: String::new(),
+            project: String::new(),
+            source: String::new(),
+            reason: None,
+            ops: vec![],
+            descriptions: vec![],
+            diff: Diff::default(),
+            status: Status::Pending,
+            note: None,
+            error: None,
+            applied: vec![],
+            restore_point: None,
+            verification: None,
+            undo: None,
+            undo_of: None,
+            drivers: vec![],
+        };
+        app.approvals.all.lock().unwrap().push(approval);
+        let task_app = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(DECISION_TIMEOUT).await;
+            task_app.approvals.expire(&task_app, "a");
+        });
+        let status = || app.approvals.all.lock().unwrap()[0].status;
+        tokio::time::sleep(DECISION_TIMEOUT - Duration::from_secs(1)).await;
+        assert_eq!(status(), Status::Pending);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(status(), Status::Expired);
+        assert!(app.approvals.all.lock().unwrap()[0].decided.is_some());
+        let _ = std::fs::remove_dir_all(paths.data);
+    }
 
     #[test]
     fn parent_connection_is_hidden_only_for_classes_owned_by_its_proxy() {

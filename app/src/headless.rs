@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -176,14 +176,8 @@ fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
 
 fn init_logging(paths: &config::Paths) -> anyhow::Result<()> {
     let path = paths.logs().join("headless.log");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
+    let file = CappedLog::open(path.clone(), CappedLog::MAX_BYTES)
         .with_context(|| format!("could not open {}", path.display()))?;
-    config::restrict(&path);
-    let file = CappedLog(Mutex::new(file));
     let filter = tracing_subscriber::EnvFilter::try_from_env("OPENCOMPOSER_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::registry()
@@ -198,7 +192,42 @@ fn init_logging(paths: &config::Paths) -> anyhow::Result<()> {
     Ok(())
 }
 
-struct CappedLog(Mutex<File>);
+/// `headless.log`, kept under `max` bytes by moving a full file to `headless.log.1`.
+struct CappedLog {
+    path: PathBuf,
+    max: u64,
+    file: Mutex<Option<File>>,
+}
+
+impl CappedLog {
+    const MAX_BYTES: u64 = 1024 * 1024;
+
+    fn open(path: PathBuf, max: u64) -> io::Result<Self> {
+        let file = Self::open_file(&path)?;
+        Ok(Self { path, max, file: Mutex::new(Some(file)) })
+    }
+
+    fn open_file(path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+        config::restrict(path);
+        Ok(file)
+    }
+
+    /// Windows can't rename an open file, so the handle is closed first. If the rename fails,
+    /// start the file over rather than lose the line being written.
+    fn rotate(&self, file: &mut Option<File>) -> io::Result<()> {
+        drop(file.take());
+        let mut backup = self.path.clone().into_os_string();
+        backup.push(".1");
+        let renamed = std::fs::rename(&self.path, backup);
+        let fresh = Self::open_file(&self.path)?;
+        if renamed.is_err() {
+            fresh.set_len(0)?;
+        }
+        *file = Some(fresh);
+        Ok(())
+    }
+}
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CappedLog {
     type Writer = &'a Self;
@@ -210,18 +239,50 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CappedLog {
 
 impl Write for &CappedLog {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        const MAX_BYTES: usize = 1024 * 1024;
-        let written = buf.len().min(MAX_BYTES);
-        let mut file = self.0.lock().unwrap();
-        if file.seek(SeekFrom::End(0))? + written as u64 > MAX_BYTES as u64 {
-            file.set_len(0)?;
-            file.rewind()?;
+        let written = buf.len().min(self.max as usize);
+        let mut slot = self.file.lock().unwrap();
+        // A failed reopen after an earlier rotation leaves no handle; try again.
+        if slot.is_none() {
+            *slot = Some(CappedLog::open_file(&self.path)?);
         }
-        file.write_all(&buf[..written])?;
+        let len = slot.as_mut().unwrap().seek(SeekFrom::End(0))?;
+        if len > 0 && len + written as u64 > self.max {
+            self.rotate(&mut slot)?;
+        }
+        slot.as_mut().unwrap().write_all(&buf[..written])?;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.lock().unwrap().flush()
+        match self.file.lock().unwrap().as_mut() {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_log_rotates_to_dot_one() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("oc-log-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("headless.log");
+        let log = CappedLog::open(path.clone(), 64)?;
+        let mut w = &log;
+
+        w.write_all(&[b'a'; 40])?;
+        w.write_all(&[b'b'; 40])?;
+        assert_eq!(std::fs::read(dir.join("headless.log.1"))?, [b'a'; 40]);
+        assert_eq!(std::fs::read(&path)?, [b'b'; 40]);
+
+        w.write_all(&[b'c'; 40])?;
+        assert_eq!(std::fs::read(dir.join("headless.log.1"))?, [b'b'; 40]);
+        assert_eq!(std::fs::read(&path)?, [b'c'; 40]);
+        assert!(std::fs::metadata(&path)?.len() + std::fs::metadata(dir.join("headless.log.1"))?.len() <= 128);
+
+        std::fs::remove_dir_all(dir)
     }
 }

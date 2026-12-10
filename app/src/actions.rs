@@ -1155,7 +1155,7 @@ pub fn outcome(a: &Approval) -> Value {
         },
         Status::Expired => "No one approved this within 15 minutes; nothing was changed.".into(),
         Status::Failed => format!("Approved, but Director refused: {}", a.error.clone().unwrap_or_default()),
-        Status::Pending => "Pending approval. Approvals require the openComposer window.".into(),
+        Status::Pending => "Pending approval. Approvals require the openComposer window; in headless mode nothing can approve it, and it expires after 15 minutes.".into(),
         Status::Applying => "Still in progress.".into(),
     };
     json!({
